@@ -670,10 +670,23 @@ final class Gemini {
         } else {
             try prepareComposer()
         }
-        let model = try request.model.map { try chooseModel($0).selected } ?? selectedModel(in: readModels())
+        let allowsMissingModelMenu = request.model == nil && (request.mode == "task" || request.continueMarker != nil)
+        func currentModelOrNil() throws -> String? {
+            do {
+                return try selectedModel(in: readModels())
+            } catch let error as BridgeError where allowsMissingModelMenu && error.code == "model_menu_missing" {
+                return nil
+            }
+        }
+        let model: String?
+        if let requested = request.model {
+            model = try chooseModel(requested).selected
+        } else {
+            model = try currentModelOrNil()
+        }
         if request.continueMarker == nil, let directory = request.directory {
             try selectFolder(directory)
-            guard try selectedModel(in: readModels()) == model else {
+            if let model, let afterFolder = try currentModelOrNil(), afterFolder != model {
                 throw BridgeError("model_not_selected", "Gemini changed the selected model after attaching the folder.")
             }
         }
@@ -746,7 +759,7 @@ final class Gemini {
             result["status"] = "task_failed"
             result["detail"] = failed.map { labels($0).filter { !$0.isEmpty }.joined(separator: " ") }
         } else if stop == nil && (complete != nil || (request.mode == "chat" && copy != nil)) {
-            if let copy, let reply = replyText(copy) {
+            if let copy, let reply = replyText(copy, turnItems: turnItems, promptRow: promptRow) {
                 result["status"] = "completed"
                 result["reply"] = reply
             } else {
@@ -776,7 +789,7 @@ final class Gemini {
         return nil
     }
 
-    private func replyText(_ copy: AXUIElement) -> String? {
+    private func replyText(_ copy: AXUIElement, turnItems: ArraySlice<AXUIElement>, promptRow: AXUIElement?) -> String? {
         var fragments: [String] = []
         func collect(_ element: AXUIElement, depth: Int = 0) {
             guard depth < 28 else { return }
@@ -790,7 +803,20 @@ final class Gemini {
             }
             for child in attr(element, "AXChildren") as? [AXUIElement] ?? [] { collect(child, depth: depth + 1) }
         }
-        if let row = ancestorRow(copy) { collect(row) }
+        var replyRows: [AXUIElement] = []
+        if let promptRow {
+            for item in turnItems where label(item, "AXRole") == "AXRow" {
+                guard !CFEqual(promptRow, item),
+                      !replyRows.contains(where: { CFEqual($0, item) }) else { continue }
+                replyRows.append(item)
+            }
+        }
+        if let copyRow = ancestorRow(copy),
+           promptRow.map({ !CFEqual($0, copyRow) }) ?? true,
+           !replyRows.contains(where: { CFEqual($0, copyRow) }) {
+            replyRows.append(copyRow)
+        }
+        for row in replyRows { collect(row) }
         let axText = fragments.isEmpty ? nil : fragments.joined(separator: "\n")
         guard app.isActive else { return axText }
         let board = NSPasteboard.general
